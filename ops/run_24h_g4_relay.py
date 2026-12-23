@@ -107,13 +107,37 @@ async def main(args: argparse.Namespace) -> int:
             print('[g4-relay] G4 READY! GPU:', rt.get('actual_gpu'), 'endpoint:', rt.get('endpoint'), flush=True)
             if not args.retry_failed:
                 return 0
-            tasks = json.loads(op.open(f'{base_url}/api/tasks?limit=100', timeout=15).read().decode()).get('items', [])
+            retry_markers = (
+                'Colab运行时已回收或释放',
+                'GPU/ComfyUI 未就绪',
+                'GPU 运行时连接中断',
+                'GPU尚未申请',
+                '服务重启中断了提交',
+            )
             to_retry = []
-            for t in tasks:
-                if t.get('status') == 'failed' and 'Colab运行时已回收或释放' in str(t.get('error') or ''):
-                    to_retry.append(t)
-                elif t.get('status') == 'completed':
+            seen_keys = set()
+            page = 1
+            while page <= 20:
+                items = json.loads(
+                    op.open(f'{base_url}/api/tasks?page={page}&limit=100&paginated=true', timeout=15).read().decode()
+                ).get('items', [])
+                if not items:
                     break
+                stop = False
+                for t in items:
+                    if t.get('status') == 'completed':
+                        stop = True
+                        break
+                    err_txt = str(t.get('error') or '')
+                    if t.get('status') == 'failed' and any(m in err_txt for m in retry_markers):
+                        p_obj = t.get('params') or {}
+                        dedup_key = (p_obj.get('workflow_id') or '', p_obj.get('prompt') or '')
+                        if dedup_key not in seen_keys:
+                            seen_keys.add(dedup_key)
+                            to_retry.append(t)
+                if stop:
+                    break
+                page += 1
             to_retry.reverse()
             print(f'[g4-relay] RETRYING {len(to_retry)} FAILED TASKS...', flush=True)
             ok = 0

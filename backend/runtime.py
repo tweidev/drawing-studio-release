@@ -434,6 +434,12 @@ class Runtime:
         self._starting_task = None
         self._kernel_verified_id = None
         self._kernel_verified_at = 0.0
+        self._ui_pool_size = 2
+        self._ui_locks = [asyncio.Lock() for _ in range(self._ui_pool_size)]
+        self._ui_kernels: list[str | None] = [None] * self._ui_pool_size
+        self._ui_verified_at: list[float] = [0.0] * self._ui_pool_size
+        self._ui_endpoint: str | None = None
+        self._ui_rr = 0
         self._min_retry_interval = 15.0
         self._sleep = asyncio.sleep
         self._jitter_fn = random.uniform
@@ -1046,6 +1052,7 @@ class Runtime:
             self._health_failures = 0
             self._kernel_verified_id = None
             self._kernel_verified_at = 0.0
+            self._reset_ui_kernels()
             await self._event('off', '已完成状态复位与残留清理')
             return self._public()
 
@@ -1116,6 +1123,7 @@ class Runtime:
                     raise AdapterError('Colab尚未确认释放，保留句柄，请重试关闭')
             if self.cu_ledger is not None:
                 self.cu_ledger.end_session(self.scope, reason=trigger)
+            self._reset_ui_kernels()
             prev_logs = list(self.handle.get('logs') or [])[-180:]
             self.handle = {
                 'state': 'off',
@@ -1385,6 +1393,144 @@ class Runtime:
                 if 'ConnectionClosed' in type(exc).__name__:
                     self.handle['proxy_expires_at'] = 0.0
                 raise AdapterError(f'Jupyter通道失败（{type(exc).__name__}），执行结果可能未知') from None
+
+    def _reset_ui_kernels(self):
+        self._ui_kernels = [None] * self._ui_pool_size
+        self._ui_verified_at = [0.0] * self._ui_pool_size
+        self._ui_endpoint = None
+
+    def _pick_ui_slot(self) -> int:
+        for i, lock in enumerate(self._ui_locks):
+            if not lock.locked():
+                return i
+        slot = self._ui_rr % self._ui_pool_size
+        self._ui_rr = (self._ui_rr + 1) % self._ui_pool_size
+        return slot
+
+    async def execute_ui(self, code, timeout=60, *, activity=True, interrupt_on_timeout=False):
+        """Execute a ComfyUI UI proxy request on a dedicated Jupyter kernel pool.
+
+        Completely isolated from `self.kernel_lock` so native ComfyUI browsing never
+        blocks behind image generation, model syncs, or download polling.
+        """
+        slot = self._pick_ui_slot()
+        async with self._ui_locks[slot]:
+            if activity:
+                self.touch_activity(persist=False)
+            cur_ep = self.handle.get('endpoint')
+            if cur_ep != self._ui_endpoint:
+                self._ui_kernels = [None] * self._ui_pool_size
+                self._ui_verified_at = [0.0] * self._ui_pool_size
+                self._ui_endpoint = cur_ep
+            url, token = await self._connection()
+            params = {'colab-runtime-proxy-token': token, 'authuser': '0'}
+            headers = {'X-Colab-Client-Agent': 'colab-cli', 'X-Colab-Runtime-Proxy-Token': token}
+            sent = False
+
+            async def _ensure_ui_kernel(existing_kid):
+                async with httpx.AsyncClient(timeout=30) as client:
+                    if existing_kid:
+                        r = await client.get(url + '/api/kernels/' + quote(existing_kid, safe=''), params=params, headers=headers)
+                        if r.status_code == 200:
+                            return existing_kid
+                        if r.status_code != 404:
+                            raise AdapterError(f'UI内核查询失败（HTTP {r.status_code}）')
+                    r = await client.post(url + '/api/kernels', json={'name': 'python3'}, params=params, headers=headers)
+                    if r.status_code not in (200, 201):
+                        raise AdapterError(f'创建UI内核失败（HTTP {r.status_code}）')
+                    return r.json()['id']
+
+            try:
+                now_m = time.monotonic()
+                kernel = self._ui_kernels[slot]
+                used_cached = bool(kernel and (now_m - self._ui_verified_at[slot]) < 60.0)
+                if not used_cached:
+                    kernel = await _ensure_ui_kernel(kernel)
+                    self._ui_kernels[slot] = kernel
+                    self._ui_verified_at[slot] = time.monotonic()
+
+                session, msgid = uuid.uuid4().hex, uuid.uuid4().hex
+                message = {
+                    'header': {
+                        'msg_id': msgid, 'session': session, 'username': 'drawing-studio-ui',
+                        'date': datetime.now(timezone.utc).isoformat(), 'msg_type': 'execute_request', 'version': '5.3',
+                    },
+                    'parent_header': {}, 'metadata': {}, 'channel': 'shell',
+                    'content': {
+                        'code': code, 'silent': False, 'store_history': False, 'user_expressions': {},
+                        'allow_stdin': False, 'stop_on_error': True,
+                    },
+                }
+
+                def _ws_url(kid):
+                    return (
+                        url.replace('https://', 'wss://', 1).replace('http://', 'ws://', 1)
+                        + '/api/kernels/' + quote(kid, safe='') + '/channels?' + urlencode({**params, 'session_id': session})
+                    )
+
+                stdout, stderr, error, reply, idle = [], [], None, False, False
+
+                async def _run_ws(kid):
+                    nonlocal error, reply, idle, sent
+                    async with connect(_ws_url(kid), additional_headers=headers, open_timeout=30, max_size=None) as ws:
+                        self._ui_kernels[slot] = kid
+                        self._ui_verified_at[slot] = time.monotonic()
+                        sent = True
+                        await ws.send(self.pack(message))
+                        async for raw in ws:
+                            m = self.unpack(raw)
+                            if (m.get('parent_header') or {}).get('msg_id') != msgid:
+                                continue
+                            kind, c = (m.get('header') or {}).get('msg_type'), m.get('content') or {}
+                            if kind == 'stream':
+                                (stderr if c.get('name') == 'stderr' else stdout).append(c.get('text', ''))
+                            elif kind in ('execute_result', 'display_data'):
+                                stdout.append(str(c.get('data', {}).get('text/plain', '')) + '\n')
+                            elif kind == 'error':
+                                error = {'name': c.get('ename'), 'value': c.get('evalue')}
+                            elif kind == 'execute_reply':
+                                reply = True
+                                if c.get('status') == 'error':
+                                    error = {'name': c.get('ename'), 'value': c.get('evalue')}
+                                elif c.get('status') not in {'ok'}:
+                                    error = {'name': 'ExecutionAborted', 'value': c.get('status')}
+                            elif kind == 'status' and c.get('execution_state') == 'idle':
+                                idle = True
+                            if reply and idle:
+                                break
+
+                async with asyncio.timeout(timeout):
+                    try:
+                        await _run_ws(kernel)
+                    except Exception:
+                        self._ui_kernels[slot] = None
+                        self._ui_verified_at[slot] = 0.0
+                        if sent or not used_cached:
+                            raise
+                        kernel = await _ensure_ui_kernel(None)
+                        self._ui_kernels[slot] = kernel
+                        await _run_ws(kernel)
+                if not (reply and idle):
+                    self._ui_kernels[slot] = None
+                    self._ui_verified_at[slot] = 0.0
+                    raise AdapterError('Jupyter UI连接提前关闭，执行结果未知')
+                return {'stdout': ''.join(stdout), 'stderr': ''.join(stderr), 'executionError': error}
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                self._ui_kernels[slot] = None
+                self._ui_verified_at[slot] = 0.0
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise AdapterError('Jupyter UI通道超时') from None
+            except AdapterError:
+                self._ui_kernels[slot] = None
+                self._ui_verified_at[slot] = 0.0
+                raise
+            except Exception as exc:
+                self._ui_kernels[slot] = None
+                self._ui_verified_at[slot] = 0.0
+                if 'ConnectionClosed' in type(exc).__name__:
+                    self.handle['proxy_expires_at'] = 0.0
+                raise AdapterError(f'Jupyter UI通道失败（{type(exc).__name__}）') from None
 
     async def _execute_with_retry(self, code, timeout=30, *, retries=4, delay=3.0, activity=True):
         last_exc = None

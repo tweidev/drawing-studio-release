@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 import json as jsonlib
 import inspect
 import logging
@@ -632,6 +633,15 @@ print('DRAWING_RESULT:' + _json.dumps({'nodes': _out, 'fallback': _fallback}))
 '''
 
 class Comfy:
+    _STATIC_EXTS = frozenset({
+        '.js', '.mjs', '.css', '.svg', '.woff', '.woff2', '.ttf', '.otf', '.eot',
+        '.ico', '.png', '.webp', '.jpg', '.jpeg', '.gif', '.wasm', '.map',
+    })
+    _DYNAMIC_PREFIXES = (
+        'api/', 'view', 'object_info', 'prompt', 'history', 'queue',
+        'system_stats', 'embeddings', 'upload', 'ws', 'interrupt', 'free', 'userdata',
+    )
+
     def __init__(self, runtime):
         self.runtime = runtime
         self.sync_locks = {}
@@ -640,24 +650,33 @@ class Comfy:
         self.sync_poll_interval = 2.0
         self.sync_poll_max_timeouts = 6
         self.sync_start_max_timeouts = 3
+        self._asset_cache: OrderedDict[tuple[str, str], tuple[int, dict, bytes]] = OrderedDict()
+        self._asset_cache_bytes = 0
+        self._asset_cache_max_items = 512
+        self._asset_cache_max_bytes = 64 * 1024 * 1024
+        self._asset_cache_max_entry = 8 * 1024 * 1024
+        self._asset_cache_endpoint = None
 
     _TRANSIENT_JUPYTER_MARKERS = (
         'ConnectionClosed',
         'Jupyter通道失败',
         'Jupyter连接提前关闭',
+        'Jupyter UI通道失败',
+        'Jupyter UI连接提前关闭',
         'ReadTimeout',
         'ConnectTimeout',
         'RemoteProtocolError',
     )
 
-    async def _run(self, source, payload, timeout=120, *, interrupt_on_timeout=True, retries=1):
+    async def _run(self, source, payload, timeout=120, *, interrupt_on_timeout=True, retries=1, use_ui_pool=False):
         encoded = base64.b64encode(jsonlib.dumps(payload).encode()).decode()
         options = {} if interrupt_on_timeout else {'interrupt_on_timeout': False}
+        exec_fn = self.runtime.execute_ui if (use_ui_pool and hasattr(self.runtime, 'execute_ui')) else self.runtime.execute
         attempts = max(1, int(retries or 1))
         result = None
         for attempt in range(attempts):
             try:
-                result = await self.runtime.execute(source.replace('PAYLOAD', repr(encoded)), timeout=timeout, **options)
+                result = await exec_fn(source.replace('PAYLOAD', repr(encoded)), timeout=timeout, **options)
                 break
             except AdapterError as exc:
                 msg = str(exc)
@@ -687,7 +706,7 @@ class Comfy:
             raise AdapterError('ComfyUI代理路径无效')
         return path.lstrip('/')
 
-    async def raw_request(self, method, path, json=None, data=None, params=None, headers=None, timeout=120, files=None, port=8188):
+    async def raw_request(self, method, path, json=None, data=None, params=None, headers=None, timeout=120, files=None, port=8188, use_ui_pool=False):
         headers = dict(headers or {})
         if files:
             import httpx
@@ -705,9 +724,54 @@ class Comfy:
         idempotent_retries = 3 if (upper_method in {'GET', 'HEAD'} or clean_path.startswith('upload/')) else 1
         result = await self._run(HTTP_CODE, {'port': self._port(port), 'method': upper_method, 'path': clean_path, 'json': json,
             'data': base64.b64encode(data).decode() if data is not None else None,
-            'params': params, 'headers': headers, 'timeout': timeout}, timeout=timeout + 30, retries=idempotent_retries)
+            'params': params, 'headers': headers, 'timeout': timeout}, timeout=timeout + 30, retries=idempotent_retries, use_ui_pool=use_ui_pool)
         result['body'] = base64.b64decode(result['body'])
         return result
+
+    def _is_cacheable_static(self, method: str, clean_path: str) -> bool:
+        if method.upper() != 'GET' or not clean_path:
+            return False
+        low = clean_path.lower()
+        if any(low == p or low.startswith(p) for p in self._DYNAMIC_PREFIXES):
+            return False
+        if low.startswith(('assets/', 'scripts/', 'lib/', 'templates/')):
+            return True
+        return PurePosixPath(low).suffix in self._STATIC_EXTS
+
+    def _cache_get(self, key: tuple[str, str]):
+        ep = getattr(self.runtime, 'handle', {}).get('endpoint')
+        if ep != self._asset_cache_endpoint:
+            self._asset_cache.clear()
+            self._asset_cache_bytes = 0
+            self._asset_cache_endpoint = ep
+            return None
+        entry = self._asset_cache.get(key)
+        if entry is not None:
+            self._asset_cache.move_to_end(key)
+        return entry
+
+    def _cache_put(self, key: tuple[str, str], status: int, headers: dict, body: bytes):
+        size = len(body)
+        if status != 200 or size > self._asset_cache_max_entry:
+            return
+        ep = getattr(self.runtime, 'handle', {}).get('endpoint')
+        if ep != self._asset_cache_endpoint:
+            self._asset_cache.clear()
+            self._asset_cache_bytes = 0
+            self._asset_cache_endpoint = ep
+        old = self._asset_cache.pop(key, None)
+        if old is not None:
+            self._asset_cache_bytes -= len(old[2])
+        while self._asset_cache and (
+            len(self._asset_cache) >= self._asset_cache_max_items
+            or self._asset_cache_bytes + size > self._asset_cache_max_bytes
+        ):
+            _, evicted = self._asset_cache.popitem(last=False)
+            self._asset_cache_bytes -= len(evicted[2])
+        cached_headers = dict(headers)
+        cached_headers.setdefault('Cache-Control', 'public, max-age=3600')
+        self._asset_cache[key] = (status, cached_headers, body)
+        self._asset_cache_bytes += size
 
     async def request(self, method, path, json=None, data=None, **kwargs):
         r = await self.raw_request(method, path, json=json, data=data, **kwargs)
@@ -721,8 +785,16 @@ class Comfy:
     async def proxy(self, path, request):
         from starlette.responses import Response
         query = list(request.query_params.multi_items())
+        clean_path = self._path(path)
+        cacheable = self._is_cacheable_static(request.method, clean_path)
+        cache_key = (clean_path, urlencode(query)) if cacheable else None
+        if cache_key is not None:
+            hit = self._cache_get(cache_key)
+            if hit is not None:
+                c_status, c_headers, c_body = hit
+                return Response(c_body, status_code=c_status, headers=c_headers)
         safe_headers = {k: v for k, v in request.headers.items() if k.lower() in {'content-type', 'accept', 'if-none-match', 'if-modified-since', 'range'}}
-        r = await self.raw_request(request.method, path, data=await request.body(), params=query, headers=safe_headers)
+        r = await self.raw_request(request.method, path, data=await request.body(), params=query, headers=safe_headers, use_ui_pool=True)
         headers = r['headers']
         for key in list(headers):
             if key.lower() == 'location' and headers[key].startswith('/'):
@@ -737,6 +809,10 @@ class Comfy:
             # same-origin paths centrally while leaving external extension URLs untouched.
             shim = b'''<script>(()=>{const fix=u=>{try{const x=new URL(u,location.href);if(x.origin===location.origin&&!x.pathname.startsWith('/comfy/')){x.pathname='/comfy'+x.pathname;return x.href}}catch{}return u};const F=window.fetch;window.fetch=(u,o)=>F(u instanceof Request?new Request(fix(u.url),u):fix(u),o);const W=window.WebSocket;window.WebSocket=class extends W{constructor(u,p){const x=new URL(u,location.href);if(x.host===location.host&&!x.pathname.startsWith('/comfy/'))x.pathname='/comfy'+x.pathname;super(x.href,p)}};const O=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u,...a){return O.call(this,m,fix(u),...a)}})();</script>'''
             body = body.replace(b'<head>', b'<head>' + shim, 1)
+        elif cache_key is not None and 'text/html' not in content_type:
+            self._cache_put(cache_key, r['status'], headers, body)
+            if r['status'] == 200:
+                headers = {**headers, 'Cache-Control': headers.get('Cache-Control', 'public, max-age=3600')}
         return Response(body, status_code=r['status'], headers=headers)
 
     async def _execution_control(self, source, payload, timeout=25):
