@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path, PurePosixPath
 import secrets
 import tempfile
@@ -273,6 +274,8 @@ MODEL_LOADERS = {
     "SeedVR2LoadDiTModel": {"model": "seedvr2"},
     "SeedVR2LoadVAEModel": {"model": "seedvr2"},
     "MinimaxH3LatentUpscaler3DRefineHandoff": {"model_name": "latent_upscale_models"},
+    "MinimaxH3LatentUpscalerNode2D": {"model_name": "latent_upscale_models"},
+    "LatentUpscaleModelLoader": {"model_name": "latent_upscale_models"},
     "RIFE VFI": {"ckpt_name": "vfi_models"},
 }
 
@@ -1084,10 +1087,30 @@ class WorkflowStore:
         h3_ref_nodes = [(key, node) for key, node in h3_nodes if node.get("class_type") == "MiniMaxH3ReferenceToVideo"]
         h3_i2v_nodes = [(key, node) for key, node in h3_nodes if node.get("class_type") == "MiniMaxH3ImageToVideo"]
         h3_continue_mode = bool(h3_i2v_nodes and any(n.get("class_type") == "LoadVideo" for n in record.get("workflow", {}).values()))
+        h3_explicit_dims = set()
         if h3_nodes:
+            h3_explicit_dims = {k for k in ("width", "height") if p.get(k) is not None}
             original = h3_nodes[0][1]["inputs"]
+            linked_dims = {}
+            for key in ("width", "height"):
+                orig_val = original.get(key)
+                if isinstance(orig_val, list) and orig_val:
+                    src_node = record.get("workflow", {}).get(str(orig_val[0]), {})
+                    if src_node.get("class_type") == "ResolutionSelector":
+                        s_in = src_node.get("inputs") or {}
+                        ar_str = str(s_in.get("aspect_ratio", "16:9"))
+                        m_ar = re.search(r"(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)", ar_str)
+                        mp = float(s_in.get("megapixels", 1.0))
+                        mult = max(32, int(s_in.get("multiple", 32)))
+                        if m_ar and mp > 0:
+                            rw, rh = float(m_ar.group(1)), float(m_ar.group(2))
+                            pixels = mp * 1024.0 * 1024.0
+                            linked_dims["width"] = max(mult, int(round(math.sqrt(pixels * rw / rh) / mult)) * mult)
+                            linked_dims["height"] = max(mult, int(round(math.sqrt(pixels * rh / rw) / mult)) * mult)
             for key in ("width", "height", "length"):
-                p.setdefault(key, original.get(key, 124 if key == "length" else 864 if key == "width" else 480))
+                orig_val = original.get(key)
+                default_val = 124 if key == "length" else linked_dims.get(key, 864 if key == "width" else 480)
+                p.setdefault(key, default_val if (orig_val is None or isinstance(orig_val, list)) else orig_val)
             sampler = next((n["inputs"] for n in record["workflow"].values()
                             if n.get("class_type") in ("KSampler", "KSamplerAdvanced", "BasicScheduler") and "steps" in n["inputs"]), {})
             p.setdefault("steps", sampler.get("steps", 8))
@@ -1197,7 +1220,7 @@ class WorkflowStore:
                     up.setdefault(new, up[old])
             p["upscale"] = up
         if p.get("seed") in (None, -1, "-1", ""):
-            p["seed"] = secrets.randbits(32 if (p["mode"] in ("seedvr2", "video_seedvr2") or ident in ("seedvr2", "video-seedvr2")) else 63)
+            p["seed"] = secrets.randbits(32 if (p["mode"] in ("seedvr2", "video_seedvr2") or ident in ("seedvr2", "video-seedvr2")) else 48)
         else:
             p["seed"] = int(p["seed"])
             if p["mode"] in ("seedvr2", "video_seedvr2") or ident in ("seedvr2", "video-seedvr2"):
@@ -1235,15 +1258,20 @@ class WorkflowStore:
         def resolve(ref, kind):
             if not ref:
                 raise WorkflowError(f"未选择 {kind} 模型")
-            matches = [m for m in catalog if ref in (m.get("id"), m.get("name"), m.get("filename"), m.get("comfy_name"))]
+            ref_norm = str(ref).replace("\\", "/")
+            ref_base = ref_norm.rsplit("/", 1)[-1]
+            candidates = {ref, ref_norm, ref_base}
+            matches = [m for m in catalog if any(m.get(k) in candidates for k in ("id", "name", "filename", "comfy_name"))]
             matches.sort(key=lambda m: (bool(m.get("drive_file_id")), m.get("kind") == kind, m.get("status") in ("ready", "cached")), reverse=True)
             item = matches[0] if matches else None
             if item is None and resolver:
-                item = resolver(ref, kind)
+                item = resolver(ref_norm, kind)
+                if item is None and ref_base != ref_norm:
+                    item = resolver(ref_base, kind)
             if isinstance(item, dict):
                 item = copy.deepcopy(item)
             else:
-                item = {"id": ref, "filename": item or ref, "kind": kind, "unindexed": True}
+                item = {"id": ref_base, "filename": item or ref_base, "kind": kind, "unindexed": True}
             name = item.get("comfy_name") or item.get("filename") or item.get("path") or item.get("name")
             name = _path(name)
             item["comfy_name"] = name
@@ -1272,8 +1300,13 @@ class WorkflowStore:
                         node["inputs"]["shift"] = p["shift"]
             # H3 controls work for every imported graph, including legacy manifests.
             # Apply the validated native values after arbitrary user mappings.
-            for node_id, _ in h3_nodes:
-                prompt[node_id]["inputs"].update({key: p[key] for key in ("width", "height", "length")})
+            for node_id, orig_node in h3_nodes:
+                orig_inputs = orig_node.get("inputs") or {}
+                updates = {"length": p["length"]}
+                for key in ("width", "height"):
+                    if key in h3_explicit_dims or not isinstance(orig_inputs.get(key), list):
+                        updates[key] = p[key]
+                prompt[node_id]["inputs"].update(updates)
             # Match imported slots by node identity or registered filename, never list order.
             slots = {key: node for key, node in prompt.items()
                      if node.get("class_type") in ("LoraLoader", "LoraLoaderModelOnly")}
@@ -1451,6 +1484,12 @@ class WorkflowStore:
                 value = node["inputs"].get(field)
                 if isinstance(value, str):
                     node["inputs"][field] = resolve(value, kind)
+            if node.get("class_type") == "H3PowerLoraStack":
+                for slot in node["inputs"].values():
+                    if isinstance(slot, dict) and slot.get("on") and isinstance(slot.get("lora"), str):
+                        lora_val = slot["lora"].strip()
+                        if lora_val and lora_val.lower() != "none":
+                            slot["lora"] = resolve(lora_val, "loras")
         if h3_nodes:
             # Finalize after custom field mappings, preserving audio/video references.
             interp = parse_frame_interp(p.get("frame_interp"))
@@ -1575,10 +1614,14 @@ class WorkflowStore:
                 metadata = object_info[node["class_type"]]
                 for field, spec in metadata.get("input", {}).get("required", {}).items():
                     if field not in node["inputs"]:
+                        if isinstance(spec, list) and spec and spec[0] == "COMFY_AUTOGROW_V3" and any(k.startswith(f"{field}.") for k in node["inputs"]):
+                            continue
                         errors.append(f"{node_id}.{field} 缺少必填输入")
                 for group in ("required", "optional"):
                     for field, spec in metadata.get("input", {}).get(group, {}).items():
                         value = node["inputs"].get(field)
+                        if node["class_type"] == "CustomCombo" and field == "choice":
+                            continue  # CustomCombo options come dynamically from option1..option10
                         choices = combo_choices(spec)
                         if choices is not None and value is not None and not isinstance(value, list) and value not in choices:
                             errors.append(f"{node_id}.{field}: {value!r} 不在服务器可选项中（模型可能尚未同步或节点版本不同）")

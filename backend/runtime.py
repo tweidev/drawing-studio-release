@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
 import logging
@@ -520,22 +521,46 @@ class Runtime:
     async def _tun(self, method, path, params=None, headers=None, account_id: str | None = None):
         aid = self._effective_account_id(account_id)
         token = await self.oauth.token(account_id=aid)
-        for attempt in range(2):
+        auth_refreshed = False
+        net_retries = 0
+        max_net_retries = 3
+        while True:
             try:
                 async with httpx.AsyncClient(timeout=60) as client:
                     r = await client.request(method, TUNNEL + path, params={'authuser': '0', **(params or {})},
                         headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli', **(headers or {})})
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
+                if net_retries < max_net_retries:
+                    net_retries += 1
+                    log.warning(
+                        'Colab tunnel transient network error (%s %s, retry %d/%d): %s',
+                        method,
+                        path,
+                        net_retries,
+                        max_net_retries,
+                        exc,
+                    )
+                    await asyncio.sleep(float(net_retries))
+                    continue
                 raise TunnelRequestError(
                     'Colab隧道网络异常，操作结果可能未知；保留实例句柄后协调',
                     status_code=None,
                     payload=None,
                     kind='network',
                 ) from None
-            if r.status_code == 401 and attempt == 0:
+            if r.status_code == 401 and not auth_refreshed:
+                auth_refreshed = True
                 token = await self.oauth.token(force=True, account_id=aid)
                 continue
             if r.status_code >= 400:
+                log.warning(
+                    'Colab tunnel HTTP %s %s %s params=%s body=%s',
+                    r.status_code,
+                    method,
+                    path,
+                    {k: v for k, v in (params or {}).items() if k != 'nbh'},
+                    (r.text or '').strip()[:400],
+                )
                 raise _classify_http_error(r.status_code, r.text)
             text = _strip_xssi(r.text)
             try:
@@ -641,6 +666,7 @@ class Runtime:
         max_retries=None,
         retry_interval=None,
         high_ram: bool | None = None,
+        skip_bootstrap: bool = False,
     ):
         # Persist acceptance before scheduling any network-bound work. No await:
         # concurrent HTTP submissions cannot both reserve the same runtime.
@@ -703,6 +729,7 @@ class Runtime:
         max_retries=None,
         retry_interval=None,
         high_ram: bool | None = None,
+        skip_bootstrap: bool = False,
     ):
         if not reserved:
             self.reserve_start(
@@ -766,7 +793,40 @@ class Runtime:
                 retry_max = max(0, policy['retry_max'])
                 retry_interval = max(0.0, policy['retry_interval'])
 
-                for attempt in range(retry_max + 1):
+                # Reuse an existing unprotected Colab assignment matching the requested GPU(s)
+                # (e.g. manually grabbed via Colab Web) instead of failing with HTTP 412 or double-allocating.
+                protected_eps = self._protected_endpoint_set()
+                cand_set = {str(g).strip().upper() for g in candidates}
+                for row in baseline_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    ep = str(row.get('endpoint') or '').strip()
+                    if not ep or ep in protected_eps:
+                        continue
+                    proxy_info = row.get('runtimeProxyInfo') or {}
+                    if not (proxy_info.get('url') and proxy_info.get('token')):
+                        continue
+                    accel = str(row.get('accelerator') or '').strip().upper()
+                    if not accel and row.get('variant') == 0:
+                        accel = 'CPU'
+                    if accel in cand_set:
+                        assigned = row
+                        target_gpu = accel
+                        self._save(
+                            gpu=target_gpu,
+                            current_target_gpu=target_gpu,
+                            retry_attempt=0,
+                            next_retry_at=None,
+                            session_start_balance=available.get('balance'),
+                            colab_account=aid,
+                        )
+                        await self._event(
+                            'allocating',
+                            f'发现已运行的 Colab {target_gpu} 实例（{ep}），直接接管',
+                        )
+                        break
+
+                for attempt in range(0 if assigned is not None else retry_max + 1):
                     target_gpu = candidates[attempt % len(candidates)]
                     request_id = str(uuid.uuid4())
                     params = {'nbh': request_id.replace('-', '_').ljust(44, '.')}
@@ -858,8 +918,10 @@ class Runtime:
                                 kind=exc.kind,
                             ) from exc
 
-                        jitter = float(self._jitter_fn(0.0, 2.0)) if retry_interval > 0 else 0.0
-                        delay = max(0.0, retry_interval + jitter)
+                        now_min = datetime.now(timezone.utc).minute
+                        base_interval = max(8.0, retry_interval * 0.65) if now_min in (59, 0, 1, 29, 30, 31) else retry_interval
+                        jitter = float(self._jitter_fn(0.0, 8.0)) if retry_interval > 0 else 0.0
+                        delay = max(0.0, base_interval + jitter)
                         next_gpu = candidates[(attempt + 1) % len(candidates)]
                         next_at = time.time() + delay
                         msg = (
@@ -886,16 +948,26 @@ class Runtime:
                         account_id=aid,
                         start_balance=start_balance,
                     )
+                if skip_bootstrap:
+                    self._save(state='ready', actual_gpu=target_gpu, error=None, disconnected_at=None, ready_at=time.time(), last_activity=time.time())
+                    return self.status()
                 await self._event('bootstrapping', '运行时已分配，安装完整ComfyUI')
                 code = (ROOT / 'colab' / 'bootstrap.py').read_text(encoding='utf-8')
                 config = {'cpu': target_gpu == 'CPU', 'comfy_ref': self.settings().get('comfy_ref', 'master'),
                           'custom_nodes': self.settings().get('custom_nodes', []),
-                          'comfy_workers': int(self.settings().get('comfy_workers', 1))}
-                result = await self.execute(code + '\nbootstrap(' + repr(config) + ')', timeout=1800)
+                          'comfy_workers': int(self.settings().get('comfy_workers', 1)),
+                          'enable_sage_attention': self.settings().get('enable_sage_attention', True),
+                          'use_sage_attention_flag': bool(self.settings().get('use_sage_attention_flag', True)),
+                          'sage_wheel_url': str(self.settings().get('sage_wheel_url') or '').strip()}
+                result = await self._run_detached_bootstrap(code, config, timeout=1800)
                 if result.get('executionError'):
                     raise AdapterError('ComfyUI初始化失败，请检查启动日志')
                 # Check actual hardware and HTTP readiness; never infer readiness from allocation.
-                probe = await self.execute("import json,requests,subprocess\nprint('DRAWING_READY:'+json.dumps({'comfy': requests.get('http://127.0.0.1:8188/system_stats',timeout=15).status_code == 200, 'gpu': subprocess.getoutput('nvidia-smi --query-gpu=name --format=csv,noheader')}))", timeout=30)
+                probe = await self._execute_with_retry(
+                    "import json,requests,subprocess\nprint('DRAWING_READY:'+json.dumps({'comfy': requests.get('http://127.0.0.1:8188/system_stats',timeout=15).status_code == 200, 'gpu': subprocess.getoutput('nvidia-smi --query-gpu=name --format=csv,noheader')}))",
+                    timeout=30,
+                    retries=3,
+                )
                 line = next((v for v in probe['stdout'].splitlines() if v.startswith('DRAWING_READY:')), None)
                 if probe.get('executionError') or not line or not json.loads(line[14:]).get('comfy'):
                     raise AdapterError('ComfyUI真实就绪探测失败')
@@ -1074,33 +1146,48 @@ class Runtime:
                             await self._event('disconnected', 'Colab运行时已回收或释放')
                     else:
                         self._proxy(matched)
-                        if self.handle.get('state') in {'ready', 'disconnected'} and not self.kernel_lock.locked() and time.monotonic() - self._health_checked > 30:
+                        if self.handle.get('state') in {'ready', 'disconnected', 'error'} and not self.kernel_lock.locked() and time.monotonic() - self._health_checked > 30:
                             self._health_checked = time.monotonic()
                             try:
-                                code = "import requests,json,subprocess\n_ports=[]\nfor _p in (8188,8189):\n try:\n  if requests.get(f'http://127.0.0.1:{_p}/system_stats',timeout=4).status_code==200: _ports.append(_p)\n except Exception: pass\nprint('DRAWING_HEALTH:'+json.dumps({'ok':8188 in _ports,'ports':_ports,'memory':subprocess.getoutput('nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits')}))"
-                                result = await self.execute(code, timeout=20, activity=False)
+                                code = "import requests,json,subprocess\n_ports=[]\nfor _p in (8188,8189):\n try:\n  if requests.get(f'http://127.0.0.1:{_p}/system_stats',timeout=12).status_code==200: _ports.append(_p)\n except Exception: pass\nprint('DRAWING_HEALTH:'+json.dumps({'ok':8188 in _ports,'ports':_ports,'memory':subprocess.getoutput('nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits')}))"
+                                result = await self.execute(code, timeout=30, activity=False)
                                 line = next((x[len('DRAWING_HEALTH:'):] for x in result['stdout'].splitlines() if x.startswith('DRAWING_HEALTH:')), None)
                                 health = json.loads(line) if line and not result.get('executionError') else {}
                                 if health.get('ok'):
                                     self._health_failures = 0
-                                patch = {
-                                    'state': 'ready' if health.get('ok') else 'error',
-                                    'worker_ports': health.get('ports') or ([8188] if health.get('ok') else []),
-                                    'error': None if health.get('ok') else 'ComfyUI不可用，可重启进程',
-                                    'message': 'ComfyUI已就绪' if health.get('ok') else 'ComfyUI不可用，可重启进程',
-                                    'disconnected_at': None,
-                                }
-                                if health.get('ok') and (self.handle.get('state') != 'ready' or not self.handle.get('ready_at')):
-                                    recovered_at = float(self.handle.get('ready_at') or self.touch_activity(persist=False))
-                                    patch['ready_at'] = recovered_at
-                                    patch['last_activity'] = max(float(self.handle.get('last_activity') or 0.0), recovered_at)
-                                    self.last_activity = patch['last_activity']
+                                    patch = {
+                                        'state': 'ready',
+                                        'worker_ports': health.get('ports') or [8188],
+                                        'error': None,
+                                        'message': 'ComfyUI已就绪',
+                                        'disconnected_at': None,
+                                    }
+                                    if self.handle.get('state') != 'ready' or not self.handle.get('ready_at'):
+                                        recovered_at = float(self.handle.get('ready_at') or self.touch_activity(persist=False))
+                                        patch['ready_at'] = recovered_at
+                                        patch['last_activity'] = max(float(self.handle.get('last_activity') or 0.0), recovered_at)
+                                        self.last_activity = patch['last_activity']
+                                else:
+                                    self._health_failures += 1
+                                    log.warning('ComfyUI health probe not ok (%d/3): %s', self._health_failures, health)
+                                    if self.handle.get('state') == 'ready' and self._health_failures < 3:
+                                        self._health_checked = time.monotonic() - 20
+                                        patch = {}
+                                    else:
+                                        patch = {
+                                            'state': 'error',
+                                            'worker_ports': [],
+                                            'error': 'ComfyUI不可用，可重启进程',
+                                            'message': 'ComfyUI不可用，可重启进程',
+                                            'disconnected_at': None,
+                                        }
                                 try:
                                     used, total = health['memory'].splitlines()[0].split(',')
                                     patch.update(memory_used=int(used.strip()) * 1024**2, memory_total=int(total.strip()) * 1024**2)
                                 except (KeyError, ValueError, IndexError):
                                     pass
-                                self._save(**patch)
+                                if patch:
+                                    self._save(**patch)
                             except AdapterError as exc:
                                 self._health_failures += 1
                                 log.warning('Runtime Jupyter health check failed (%d): %s', self._health_failures, exc)
@@ -1295,7 +1382,80 @@ class Runtime:
             except Exception as exc:
                 self._kernel_verified_id = None
                 self._kernel_verified_at = 0.0
+                if 'ConnectionClosed' in type(exc).__name__:
+                    self.handle['proxy_expires_at'] = 0.0
                 raise AdapterError(f'Jupyter通道失败（{type(exc).__name__}），执行结果可能未知') from None
+
+    async def _execute_with_retry(self, code, timeout=30, *, retries=4, delay=3.0, activity=True):
+        last_exc = None
+        for attempt in range(max(1, int(retries))):
+            try:
+                return await self.execute(code, timeout=timeout, activity=activity, interrupt_on_timeout=False)
+            except AdapterError as exc:
+                last_exc = exc
+                if attempt + 1 >= retries:
+                    raise
+                log.warning('Transient Jupyter error (attempt %d/%d): %s', attempt + 1, retries, exc)
+                await self._sleep(delay)
+        raise last_exc
+
+    async def _run_detached_bootstrap(self, code: str, config: dict, timeout: int = 1800):
+        runner_py = (
+            code
+            + '\n\nimport json as _ds_json, pathlib as _ds_pathlib, traceback as _ds_tb\n'
+            + f'_ds_cfg = {repr(config)}\n'
+            + 'try:\n'
+            + '    _ds_res = bootstrap(_ds_cfg)\n'
+            + '    _ds_pathlib.Path("/tmp/ds_boot_done.json").write_text(_ds_json.dumps({"ok": True, "res": _ds_res}, default=str))\n'
+            + 'except BaseException:\n'
+            + '    _ds_pathlib.Path("/tmp/ds_boot_done.json").write_text(_ds_json.dumps({"ok": False, "err": _ds_tb.format_exc()}))\n'
+            + '    raise\n'
+        )
+        b64 = base64.b64encode(runner_py.encode('utf-8')).decode('ascii')
+        launch_code = (
+            'import base64, pathlib, subprocess, sys\n'
+            'p = pathlib.Path("/tmp/ds_boot_runner.py")\n'
+            'done = pathlib.Path("/tmp/ds_boot_done.json")\n'
+            'if done.exists(): done.unlink()\n'
+            f'p.write_bytes(base64.b64decode({repr(b64)}))\n'
+            'log_f = open("/tmp/ds_boot.log", "wb")\n'
+            'proc = subprocess.Popen([sys.executable, "-u", str(p)], stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)\n'
+            'print("DS_BOOT_PID:" + str(proc.pid))\n'
+        )
+        launch = await self._execute_with_retry(launch_code, timeout=30, retries=4)
+        if launch.get('executionError') or 'DS_BOOT_PID:' not in launch.get('stdout', ''):
+            return launch
+        poll_code = (
+            'import json, pathlib\n'
+            'done_p = pathlib.Path("/tmp/ds_boot_done.json")\n'
+            'log_p = pathlib.Path("/tmp/ds_boot.log")\n'
+            'done = json.loads(done_p.read_text()) if done_p.exists() else None\n'
+            'tail = log_p.read_text(errors="replace")[-3000:] if log_p.exists() else ""\n'
+            'print("DS_BOOT_POLL:" + json.dumps({"done": done, "tail": tail}))\n'
+        )
+        deadline = time.monotonic() + float(timeout)
+        consecutive_errors = 0
+        while time.monotonic() < deadline:
+            await self._sleep(8.0)
+            try:
+                polled = await self._execute_with_retry(poll_code, timeout=25, retries=3, activity=False)
+                consecutive_errors = 0
+            except AdapterError as exc:
+                consecutive_errors += 1
+                log.warning('Bootstrap poll transient failure (%d): %s', consecutive_errors, exc)
+                if consecutive_errors >= 6:
+                    raise
+                continue
+            line = next((v for v in polled.get('stdout', '').splitlines() if v.startswith('DS_BOOT_POLL:')), None)
+            if not line:
+                continue
+            info = json.loads(line[len('DS_BOOT_POLL:'):])
+            done = info.get('done')
+            if done is not None:
+                if done.get('ok'):
+                    return {'stdout': info.get('tail', ''), 'stderr': '', 'executionError': None}
+                return {'stdout': info.get('tail', ''), 'stderr': done.get('err', ''), 'executionError': {'name': 'BootstrapError', 'value': str(done.get('err', ''))[-800:]}}
+        raise AdapterError('ComfyUI后台初始化超时')
 
     async def restart_comfy(self):
         async with self.lifecycle_lock:
@@ -1305,12 +1465,17 @@ class Runtime:
                 workers = max(1, min(2, int(self.settings().get('comfy_workers', 1))))
             except (TypeError, ValueError):
                 workers = 1
-            result = await self.execute(code + f'\nrestart_comfy(workers={workers})', timeout=180)
+            use_sage = bool(self.settings().get('use_sage_attention_flag', True))
+            result = await self._execute_with_retry(
+                code + f'\nrestart_comfy(workers={workers}, use_sage={use_sage!r})',
+                timeout=180,
+                retries=3,
+            )
             if result.get('executionError'):
                 await self._event('error', 'ComfyUI重启失败')
                 raise AdapterError('ComfyUI重启失败')
             ready_ts = time.time()
             self.last_activity = ready_ts
-            self._save(ready_at=ready_ts, last_activity=ready_ts, stopped_at=None, stop_reason=None, stop_trigger=None)
+            self._save(ready_at=ready_ts, last_activity=ready_ts, stopped_at=None, stop_reason=None, stop_trigger=None, error=None, disconnected_at=None)
             await self._event('ready', 'ComfyUI重启完成并已就绪')
             return await self.status()

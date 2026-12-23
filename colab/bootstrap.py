@@ -87,7 +87,78 @@ def _stop():
             _kill_pid(pid)
 
 
-def _start_one(port, cpu=False):
+def _gpu_compute_capability():
+    try:
+        out = subprocess.check_output(
+            [sys.executable, '-c',
+             'import torch; c = torch.cuda.get_device_capability(0) if torch.cuda.is_available() else (0, 0); print(f"{c[0]}.{c[1]}")'],
+            text=True, timeout=20,
+        ).strip().splitlines()[-1]
+        major, minor = out.split('.', 1)
+        return (int(major), int(minor))
+    except Exception:
+        return (0, 0)
+
+
+def _sage_importable():
+    try:
+        r = subprocess.run(
+            [sys.executable, '-c',
+             'import torch, sageattention; '
+             'q = torch.randn(1, 2, 64, 64, device="cuda", dtype=torch.bfloat16); '
+             'sageattention.sageattn(q, q, q, is_causal=False)'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _install_sage_attention(config=None):
+    """Install SageAttention without slow source compilation; gracefully fall back to SDPA."""
+    config = config or {}
+    if config.get('cpu') or not config.get('enable_sage_attention', True):
+        return False
+    cc = _gpu_compute_capability()
+    if cc < (8, 0):
+        print(f'Drawing Studio: GPU算力 SM{cc[0]}{cc[1]} < SM80，跳过 SageAttention（自动使用 SDPA）', flush=True)
+        return False
+    if _sage_importable():
+        print('Drawing Studio: SageAttention 已就绪', flush=True)
+        return True
+    try:
+        wheel_url = str(config.get('sage_wheel_url') or '').strip()
+        if wheel_url.startswith('https://'):
+            try:
+                _run([sys.executable, '-m', 'pip', 'install', '--no-deps', wheel_url])
+                if _sage_importable():
+                    print('Drawing Studio: SageAttention 已通过预编译 Wheel 安装完成', flush=True)
+                    return True
+            except Exception as exc:
+                print(f'Drawing Studio: 预编译 Wheel 安装失败（将尝试回退）: {exc}', flush=True)
+        # Tier 2: Prebuilt binary wheel only (never trigger 10+ min CUDA C++ source compile)
+        r = subprocess.run(
+            [sys.executable, '-m', 'pip', 'install', '--only-binary=:all:', 'sageattention'],
+            check=False,
+        )
+        if r.returncode == 0 and _sage_importable():
+            print('Drawing Studio: SageAttention 预编译包安装完成', flush=True)
+            return True
+        # Tier 3: Pure-Triton SageAttention 1.0.6 (zero CUDA compile, ~3s install)
+        r = subprocess.run(
+            [sys.executable, '-m', 'pip', 'install', '--no-deps', 'sageattention==1.0.6'],
+            check=False,
+        )
+        if r.returncode == 0 and _sage_importable():
+            print('Drawing Studio: SageAttention 1.0.6 (Triton) 安装完成', flush=True)
+            return True
+    except Exception as exc:
+        print(f'Drawing Studio: SageAttention 安装异常，已降级回 SDPA: {exc}', flush=True)
+    print('Drawing Studio: 未能安装 SageAttention，已自动降级为原生 SDPA', flush=True)
+    return False
+
+
+def _start_one(port, cpu=False, use_sage=False):
     port = int(port)
     COMFY.parent.mkdir(parents=True, exist_ok=True)
     log_name = 'comfy.log' if port == 8188 else f'comfy-{port}.log'
@@ -96,6 +167,8 @@ def _start_one(port, cpu=False):
     argv = [sys.executable, str(COMFY / 'main.py'), '--listen', '127.0.0.1', '--port', str(port), '--disable-auto-launch']
     if cpu:
         argv.append('--cpu')
+    elif use_sage and _sage_importable():
+        argv.append('--use-sage-attention')
     proc = subprocess.Popen(argv, cwd=COMFY, stdout=log, stderr=log, start_new_session=True)
     log.close()
     deadline = time.monotonic() + 150
@@ -122,14 +195,15 @@ def _resolve_ports(cpu=False, workers=None):
     return list(WORKER_PORTS[:count])
 
 
-def _start(cpu=False, workers=None):
+def _start(cpu=False, workers=None, use_sage=False):
     ports = _resolve_ports(cpu=cpu, workers=workers)
     pids = {}
     for port in ports:
-        pids[port] = _start_one(port, cpu=cpu)
+        pids[port] = _start_one(port, cpu=cpu, use_sage=use_sage)
     STATE.write_text(json.dumps({
         'pid': pids[8188],
         'cpu': cpu,
+        'use_sage': bool(use_sage),
         'workers': {str(p): pid for p, pid in pids.items()},
     }))
     STATE.chmod(0o600)
@@ -144,7 +218,7 @@ def ensure_extra_workers(count=2, cpu=False):
     for port in ports:
         if port == 8188 or _port_healthy(port, timeout=2):
             continue
-        workers_map[str(port)] = _start_one(port, cpu=cpu)
+        workers_map[str(port)] = _start_one(port, cpu=cpu, use_sage=bool(state.get('use_sage')))
     if workers_map:
         STATE.write_text(json.dumps({
             'pid': workers_map.get('8188', state.get('pid')),
@@ -194,15 +268,18 @@ def bootstrap(config=None):
                         link = vfi_ckpts / weight.name
                         if not link.exists():
                             link.symlink_to(weight)
-    for folder in ('checkpoints', 'loras', 'vae', 'embeddings', 'controlnet', 'upscale_models', 'diffusion_models', 'text_encoders', 'clip', 'clip_vision', 'latent_upscale_models', 'vfi_models'):
+    for folder in ('checkpoints', 'loras', 'vae', 'vae_approx', 'embeddings', 'controlnet', 'upscale_models', 'diffusion_models', 'text_encoders', 'clip', 'clip_vision', 'latent_upscale_models', 'vfi_models'):
         (COMFY / 'models' / folder).mkdir(parents=True, exist_ok=True)
+    sage_ok = _install_sage_attention(config)
+    use_sage_flag = bool(config.get('use_sage_attention_flag')) and sage_ok
     _stop()
-    _start(bool(config.get('cpu')), workers=config.get('comfy_workers'))
+    _start(bool(config.get('cpu')), workers=config.get('comfy_workers'), use_sage=use_sage_flag)
 
 
-def restart_comfy(workers=None):
+def restart_comfy(workers=None, use_sage=None):
     config = json.loads(STATE.read_text()) if STATE.exists() else {}
     _stop()
     if workers is None:
         workers = len(config.get('workers') or {}) or 1
-    _start(bool(config.get('cpu')), workers=workers)
+    sage_flag = bool(config.get('use_sage')) if use_sage is None else bool(use_sage)
+    _start(bool(config.get('cpu')), workers=workers, use_sage=sage_flag)

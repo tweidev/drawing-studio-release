@@ -268,15 +268,15 @@ class TasksPerfAndSseTests(unittest.IsolatedAsyncioTestCase):
             db.save('settings', {'id': 'main', 'comfy_workers': 2})
             self.assertEqual(t._desired_workers(), 2)
 
-            # bootstrap._resolve_ports defaults to [8188] even on >=48GB VRAM, allows 2 if requested
+            # bootstrap._resolve_ports defaults to [8188] and allows 2 on >=48GB VRAM
             boot = importlib.import_module('colab.bootstrap')
-            with patch.object(boot, '_gpu_vram_gb', return_value=96.0):
+            with patch.object(boot, '_gpu_vram_gb', return_value=80.0):
                 self.assertEqual(boot._resolve_ports(), [8188])
                 self.assertEqual(boot._resolve_ports(workers=2), [8188, 8189])
             with patch.object(boot, '_gpu_vram_gb', return_value=40.0):
                 self.assertEqual(boot._resolve_ports(workers=2), [8188])
 
-            # /api/settings defaults comfy_workers to 1 and clamps out-of-range ints
+            # /api/settings defaults comfy_workers to 1 and clamps out-of-range ints to 1..2
             from . import main
             with patch.object(main, 'db', db), patch.object(main, 'tasks', t), patch.object(main.auth, 'check', return_value='test'):
                 db.delete('settings', 'main')

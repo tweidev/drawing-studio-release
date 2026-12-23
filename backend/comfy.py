@@ -641,10 +641,30 @@ class Comfy:
         self.sync_poll_max_timeouts = 6
         self.sync_start_max_timeouts = 3
 
-    async def _run(self, source, payload, timeout=120, *, interrupt_on_timeout=True):
+    _TRANSIENT_JUPYTER_MARKERS = (
+        'ConnectionClosed',
+        'Jupyter通道失败',
+        'Jupyter连接提前关闭',
+        'ReadTimeout',
+        'ConnectTimeout',
+        'RemoteProtocolError',
+    )
+
+    async def _run(self, source, payload, timeout=120, *, interrupt_on_timeout=True, retries=1):
         encoded = base64.b64encode(jsonlib.dumps(payload).encode()).decode()
         options = {} if interrupt_on_timeout else {'interrupt_on_timeout': False}
-        result = await self.runtime.execute(source.replace('PAYLOAD', repr(encoded)), timeout=timeout, **options)
+        attempts = max(1, int(retries or 1))
+        result = None
+        for attempt in range(attempts):
+            try:
+                result = await self.runtime.execute(source.replace('PAYLOAD', repr(encoded)), timeout=timeout, **options)
+                break
+            except AdapterError as exc:
+                msg = str(exc)
+                is_transient = any(m in msg for m in self._TRANSIENT_JUPYTER_MARKERS)
+                if not is_transient or attempt + 1 >= attempts:
+                    raise
+                await asyncio.sleep(2.0)
         if result.get('executionError'):
             # Do not reflect code/input/token-containing remote tracebacks to HTTP clients.
             raise AdapterError('GPU侧操作失败：' + str(result['executionError'].get('name') or 'ExecutionError'))
@@ -680,9 +700,12 @@ class Comfy:
             headers.setdefault('Content-Type', 'application/x-www-form-urlencoded')
         if isinstance(data, str):
             data = data.encode()
-        result = await self._run(HTTP_CODE, {'port': self._port(port), 'method': method.upper(), 'path': self._path(path), 'json': json,
+        upper_method = method.upper()
+        clean_path = self._path(path)
+        idempotent_retries = 3 if (upper_method in {'GET', 'HEAD'} or clean_path.startswith('upload/')) else 1
+        result = await self._run(HTTP_CODE, {'port': self._port(port), 'method': upper_method, 'path': clean_path, 'json': json,
             'data': base64.b64encode(data).decode() if data is not None else None,
-            'params': params, 'headers': headers, 'timeout': timeout}, timeout=timeout + 30)
+            'params': params, 'headers': headers, 'timeout': timeout}, timeout=timeout + 30, retries=idempotent_retries)
         result['body'] = base64.b64decode(result['body'])
         return result
 
@@ -721,7 +744,7 @@ class Comfy:
         wrapped = 'exec(' + repr(source.replace('PAYLOAD', '_payload')) + ", {'_drawing_ws':globals().setdefault('_drawing_task_ws',{}), '_payload':PAYLOAD})"
         try:
             async with asyncio.timeout(timeout):
-                return await self._run(wrapped, payload, timeout=timeout, interrupt_on_timeout=False)
+                return await self._run(wrapped, payload, timeout=timeout, interrupt_on_timeout=False, retries=3)
         except TimeoutError:
             raise AdapterError('GPU控制通道轮询超时，将自动重试') from None
 
@@ -733,6 +756,7 @@ class Comfy:
         res = await self._run(
             OBJECT_INFO_SUBSET_CODE,
             {'port': self._port(port), 'classes': unique},
+            retries=3,
             timeout=45,
         )
         if res.get('fallback'):

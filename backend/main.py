@@ -393,6 +393,9 @@ WRITABLE_SETTINGS_FIELDS = frozenset({
     'comfy_url',
     'comfy_ref',
     'custom_nodes',
+    'enable_sage_attention',
+    'use_sage_attention_flag',
+    'sage_wheel_url',
     'active_colab_account',
     'password',
 })
@@ -1582,6 +1585,16 @@ async def task_status(task_id: str):
 @app.post('/api/tasks/{task_id}/cancel')
 async def cancel_task(task_id: str):
     return await tasks.cancel(task_id)
+
+
+@app.post('/api/tasks/{task_id}/retry-archive')
+async def retry_task_archive(task_id: str):
+    try:
+        return await tasks.retry_archive(task_id)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.post('/api/uploads')

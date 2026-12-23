@@ -279,7 +279,7 @@ def main():
                 pr = drive_req(
                     'PUT',
                     upload_url,
-                    data=_iter_mv(mv, length) if length else b'',
+                    data=bytes(mv[:length]) if length else b'',
                     headers={'Content-Type': mime, 'Content-Range': cr, 'Content-Length': str(length)},
                 )
                 if pr.status_code in (200, 201):

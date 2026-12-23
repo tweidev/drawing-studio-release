@@ -94,6 +94,10 @@ class Tasks:
         self.cancelled = set()
         self.last_activity = time.time()
         self._stopping = False
+        self._archive_tasks = {}
+        self._archive_sem = asyncio.Semaphore(2)
+        self.async_archive = True
+        self.archive_max_retries = 4
 
     @staticmethod
     def _task_media_kind(params, prompt):
@@ -115,9 +119,7 @@ class Tasks:
 
     @staticmethod
     def _is_heavy_task(row):
-        if (row or {}).get("media_kind") == "video":
-            return True
-        return Tasks._needs_gpu_free(row or {})
+        return (row or {}).get("media_kind") == "video" or Tasks._needs_gpu_free(row or {})
 
     @staticmethod
     def _task_signature(row):
@@ -309,6 +311,7 @@ class Tasks:
         if any(w and not w.done() for w in self.workers.values()):
             return
         self._stopping = False
+        archive_resume = []
         async with self._cond:
             self.pending_ids = []
             for row in sorted(self.db.list("tasks"), key=lambda r: r.get("created_at", "")):
@@ -317,12 +320,16 @@ class Tasks:
                 elif row.get("status") == "running":
                     if row.get("cancel_requested"):
                         await self._save(row, status="cancelled", stage="cancelled", finished_at=now(), retryable=False)
+                    elif row.get("stage") == "archiving" and row.get("output_refs"):
+                        archive_resume.append((row["id"], {"outputs": row["output_refs"]}, int(row.get("worker_port") or 8188)))
                     elif row.get("prompt_id"):
                         self.pending_ids.append(row["id"])
                     else:
                         await self._save(row, status="failed", stage="interrupted", retryable=True,
                                          error="服务重启中断了提交；未确认的请求不会自动重复执行，请重试", finished_at=now())
             self._cond.notify_all()
+        for ident, hist, port in archive_resume:
+            self._schedule_archive(ident, hist, port=port)
         for port in self.worker_ports:
             self.workers[port] = asyncio.create_task(self._run_worker(port), name=f"drawing-studio-worker-{port}")
 
@@ -340,6 +347,16 @@ class Tasks:
                 except asyncio.CancelledError:
                     pass
         self.workers.clear()
+        for at in tuple(self._archive_tasks.values()):
+            if at and not at.done():
+                at.cancel()
+        for at in tuple(self._archive_tasks.values()):
+            if at:
+                try:
+                    await at
+                except asyncio.CancelledError:
+                    pass
+        self._archive_tasks.clear()
 
     async def cancel(self, ident):
         row = self.db.get("tasks", ident)
@@ -493,7 +510,8 @@ class Tasks:
                     self.active_tasks[port] = None
                     if self.active_heavy_port == port:
                         self.active_heavy_port = None
-                    self.cancelled.discard(ident)
+                    if ident not in self._archive_tasks:
+                        self.cancelled.discard(ident)
                     self._cond.notify_all()
 
     async def _ready(self):
@@ -930,12 +948,16 @@ class Tasks:
                         continue
                     for field, spec in metadata.get("input", {}).get("required", {}).items():
                         if field not in node["inputs"]:
+                            if isinstance(spec, list) and spec and spec[0] == "COMFY_AUTOGROW_V3" and any(k.startswith(f"{field}.") for k in node["inputs"]):
+                                continue
                             errs.append(f"{node_id}.{field} 缺少必填输入")
                     for group in ("required", "optional"):
                         for field, spec in metadata.get("input", {}).get(group, {}).items():
                             value = node["inputs"].get(field)
                             if (node["class_type"] in ("LoadImage", "LoadImageMask") and field == "image") or (node["class_type"] == "LoadVideo" and field == "file"):
                                 continue  # local input is uploaded before native validation
+                            if node["class_type"] == "CustomCombo" and field == "choice":
+                                continue  # CustomCombo options come dynamically from option1..option10
                             choices = combo_choices(spec)
                             if choices is not None and value is not None and not isinstance(value, list) and value not in choices:
                                 errs.append(f"{node_id}.{field} 不在 ComfyUI 可选项中: {value}")
@@ -982,7 +1004,95 @@ class Tasks:
                                archiving_started_at=arch_started, **({"gen_seconds": gen_sec} if gen_sec is not None else {}),
                                current_node=None, node_type=None, node_label=None, execution_phase=None,
                                sampling_step=None, total_steps=None)
-        await self._archive(row, history, port=port)
+        if self.async_archive and self.workers:
+            self._schedule_archive(ident, history, port=port)
+        else:
+            await self._archive_with_retry(ident, history, port=port)
+
+    def _schedule_archive(self, ident, history, port=8188):
+        existing = self._archive_tasks.get(ident)
+        if existing and not existing.done():
+            return existing
+        task = asyncio.create_task(
+            self._run_archive_bg(ident, history, port=port),
+            name=f"drawing-studio-archive-{ident[:8]}",
+        )
+        self._archive_tasks[ident] = task
+        return task
+
+    async def _run_archive_bg(self, ident, history, port=8188):
+        try:
+            async with self._archive_sem:
+                await self._archive_with_retry(ident, history, port=port)
+        except TaskCancelled:
+            row = self.db.get("tasks", ident)
+            if row and row.get("status") not in TERMINAL:
+                metrics = await self._finish_metrics(row)
+                await self._save(row, status="cancelled", stage="cancelled", retryable=False, **metrics)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            row = self.db.get("tasks", ident)
+            err_msg = str(exc) or type(exc).__name__
+            if row and row.get("status") not in TERMINAL:
+                metrics = await self._finish_metrics(row)
+                await self._save(row, status="failed", stage="failed", error=err_msg,
+                                 error_details=getattr(exc, "details", {}), retryable=True, **metrics)
+            log.warning("Async archive %s (port %s) failed: %s", ident, port, err_msg)
+        finally:
+            self._archive_tasks.pop(ident, None)
+            self.cancelled.discard(ident)
+
+    async def retry_archive(self, ident):
+        row = self.db.get("tasks", ident)
+        if not row:
+            raise KeyError("任务不存在")
+        if not row.get("output_refs"):
+            raise ValueError("该任务没有可重试归档的输出引用")
+        self.cancelled.discard(ident)
+        row = await self._save(
+            row,
+            status="running",
+            stage="archiving",
+            progress=0.95,
+            error=None,
+            archive_error=None,
+            archive_retry=0,
+            cancel_requested=False,
+        )
+        self._schedule_archive(ident, {"outputs": row["output_refs"]}, port=int(row.get("worker_port") or 8188))
+        return row
+
+    async def _archive_with_retry(self, ident, history, port=8188):
+        max_retries = max(1, int(getattr(self, "archive_max_retries", 4)))
+        last_exc = None
+        for attempt in range(1, max_retries + 1):
+            self._check_cancel(ident)
+            row = self.db.get("tasks", ident)
+            if not row or row.get("status") in TERMINAL:
+                return
+            use_port = port if attempt == 1 else 8188
+            try:
+                await self._archive(row, history, port=use_port)
+                return
+            except (TaskCancelled, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                err_msg = str(exc) or type(exc).__name__
+                if attempt >= max_retries or self._stopping:
+                    raise RuntimeError(f"归档失败（已重试 {attempt}/{max_retries} 次）：{err_msg}") from exc
+                delay = min(15.0, 3.0 * (2 ** (attempt - 1)))
+                log.warning(
+                    "Task %s archive attempt %d/%d failed on port %s (%s); retrying in %.1fs",
+                    ident, attempt, max_retries, use_port, err_msg, delay,
+                )
+                row = self.db.get("tasks", ident)
+                if row and row.get("status") not in TERMINAL:
+                    await self._save(row, archive_retry=attempt, archive_error=err_msg)
+                await asyncio.sleep(delay)
+        if last_exc:
+            raise last_exc
 
     async def _wait(self, row, port=8188):
         ident, prompt_id = row["id"], row["prompt_id"]
