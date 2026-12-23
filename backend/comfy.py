@@ -12,7 +12,7 @@ import os
 import time
 import uuid
 from pathlib import PurePosixPath
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 from .runtime import AdapterError
 from .drive import file_id, KINDS
@@ -702,7 +702,8 @@ class Comfy:
     @staticmethod
     def _path(path):
         parsed = urlsplit(path)
-        if parsed.scheme or parsed.netloc or '\\' in path or '..' in PurePosixPath(parsed.path).parts:
+        decoded = unquote(parsed.path)
+        if parsed.scheme or parsed.netloc or '\\' in decoded or '..' in PurePosixPath(decoded).parts:
             raise AdapterError('ComfyUI代理路径无效')
         return path.lstrip('/')
 
@@ -785,6 +786,13 @@ class Comfy:
     async def proxy(self, path, request):
         from starlette.responses import Response
         query = list(request.query_params.multi_items())
+        # Preserve percent-encoded slashes (e.g. %2F in /api/userdata/workflows%2Ffoo.json)
+        # which FastAPI's {path:path} parameter otherwise decodes into '/'.
+        raw_path = (getattr(request, 'scope', None) or {}).get('raw_path')
+        if isinstance(raw_path, (bytes, bytearray)):
+            raw_str = raw_path.decode('ascii', errors='ignore')
+            if raw_str.startswith('/comfy/'):
+                path = raw_str[len('/comfy/'):]
         clean_path = self._path(path)
         cacheable = self._is_cacheable_static(request.method, clean_path)
         cache_key = (clean_path, urlencode(query)) if cacheable else None
