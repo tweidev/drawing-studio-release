@@ -948,7 +948,7 @@ class Tasks:
                         continue
                     for field, spec in metadata.get("input", {}).get("required", {}).items():
                         if field not in node["inputs"]:
-                            if isinstance(spec, list) and spec and spec[0] == "COMFY_AUTOGROW_V3" and any(k.startswith(f"{field}.") for k in node["inputs"]):
+                            if isinstance(spec, list) and spec and spec[0] == "COMFY_AUTOGROW_V3":
                                 continue
                             errs.append(f"{node_id}.{field} 缺少必填输入")
                     for group in ("required", "optional"):
